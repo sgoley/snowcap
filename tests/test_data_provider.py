@@ -1979,6 +1979,81 @@ class TestFetchRoleGrantsToUsersFromAccountUsage:
 
         assert result is None
 
+    @patch("snowcap.data_provider.execute")
+    def test_access_denied_falls_back(self, mock_execute):
+        """Access denied on ACCOUNT_USAGE marks the fallback and returns None."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import ACCESS_CONTROL_ERR
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = ProgrammingError(errno=ACCESS_CONTROL_ERR)
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 1
+
+    @patch("snowcap.data_provider.execute")
+    def test_unexpected_error_code_falls_back(self, mock_execute):
+        """A ProgrammingError that is neither missing-column nor access-denied falls back."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = ProgrammingError(errno=999999, msg="something else")
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 1
+
+    @patch("snowcap.data_provider.execute")
+    def test_retry_failure_falls_back(self, mock_execute):
+        """If the retry without EXPIRES_ON also fails, fall back to SHOW queries."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import INVALID_COLUMN_ERR
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = [
+            ProgrammingError(errno=INVALID_COLUMN_ERR),
+            Exception("retry boom"),
+        ]
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 2
+
+    @patch("snowcap.data_provider.execute")
+    def test_retried_query_strips_expires_on_but_keeps_base_columns(self, mock_execute):
+        """The retry query is built from the column list: EXPIRES_ON is gone and the
+        base columns survive regardless of formatting."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import INVALID_COLUMN_ERR
+        from snowcap.data_provider import _fetch_role_grants_to_users_from_account_usage
+
+        mock_execute.side_effect = [
+            ProgrammingError(errno=INVALID_COLUMN_ERR),
+            [],
+        ]
+
+        _fetch_role_grants_to_users_from_account_usage(MagicMock())
+
+        first_sql = mock_execute.call_args_list[0][0][1]
+        retry_sql = mock_execute.call_args_list[1][0][1]
+        assert "EXPIRES_ON" in first_sql
+        assert "EXPIRES_ON" not in retry_sql
+        for column in ("CREATED_ON", "ROLE", "GRANTED_TO", "GRANTEE_NAME", "GRANTED_BY"):
+            assert column in retry_sql
+
 
 class TestShouldUseAccountUsage:
     """Tests for _should_use_account_usage helper function."""
@@ -4043,14 +4118,23 @@ class TestFetchRoleGrantExpiration:
             {
                 "granted_to": "USER",
                 "grantee_name": "ALICE",
-                "expires_on": datetime.datetime(2026, 12, 1, 10, 0, 0),
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
             }
         ]
 
         result = fetch_role_grant(MagicMock(), self._user_grant_fqn())
 
         assert result["to_user"] == "ALICE"
-        assert result["until"] == "2026-12-01T10:00:00Z"
+        assert result["until"] == "2099-12-01T10:00:00Z"
+
+    def test_naive_datetime_treated_as_utc(self):
+        """The Snowflake connector returns naive datetimes; they are UTC, not local
+        time, so the wall clock carries straight into the canonical Z form."""
+        from snowcap.data_provider import _grant_expires_on
+
+        result = _grant_expires_on({"expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0)})
+
+        assert result == "2099-12-01T10:00:00Z"
 
     @patch("snowcap.data_provider.execute")
     def test_permanent_grant_until_is_none(self, mock_execute):
@@ -4122,7 +4206,7 @@ class TestFetchRoleGrantExpiration:
         """GRANTS_TO_USERS rows are normalized with their expires_on value."""
         from snowcap.data_provider import _fetch_role_grants_to_users_from_account_usage
 
-        expires = datetime.datetime(2026, 12, 1, 10, 0, 0)
+        expires = datetime.datetime(2099, 12, 1, 10, 0, 0)
         mock_execute.return_value = [
             {
                 "CREATED_ON": datetime.datetime(2024, 1, 1, 12, 0, 0),

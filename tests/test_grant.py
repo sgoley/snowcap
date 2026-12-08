@@ -1,12 +1,16 @@
+from datetime import datetime, timezone
+
 import pytest
+import yaml
 
 from snowcap import resources as res
 from snowcap.enums import GrantType, ResourceType
 from snowcap.privs import GrantedPrivilege, all_privs_for_resource_type
-from snowcap.identifiers import URN
+from snowcap.identifiers import URN, parse_URN
 from snowcap.resource_name import ResourceName
-from snowcap.resources.grant import _Grant
+from snowcap.resources.grant import _Grant, _RoleGrant, normalize_grant_expiration
 from snowcap.resources.resource import ResourcePointer
+from snowcap.var import VarString
 
 
 def test_grant_global_priv():
@@ -1148,3 +1152,92 @@ class TestRoleGrantExpiration:
         config = {"role_grants": [{"role": "oncall", "to_role": "other_role", "for_interval": "1 HOUR"}]}
         with pytest.raises(ValueError, match="only be used on a grant of a role to a user"):
             collect_blueprint_config(config)
+
+    def test_normalize_expiration_rejects_naive_datetime_without_connector_opt_in(self):
+        naive = datetime(2026, 12, 1, 0, 0, 0)
+        with pytest.raises(ValueError, match="timezone designator"):
+            normalize_grant_expiration(naive)
+        assert normalize_grant_expiration(naive, allow_naive_datetime=True) == "2026-12-01T00:00:00Z"
+
+    def test_normalize_expiration_accepts_aware_datetime(self):
+        aware = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        assert normalize_grant_expiration(aware) == "2026-12-01T10:00:00Z"
+
+    def test_yaml_unquoted_naive_until_is_rejected(self):
+        config = yaml.safe_load("until: 2026-12-01 00:00:00")
+        assert isinstance(config["until"], datetime)
+        with pytest.raises(ValueError, match="timezone designator"):
+            res.RoleGrant(role="oncall", to_user="alice", until=config["until"])
+
+    def test_yaml_unquoted_aware_until_is_accepted_and_normalized(self):
+        zulu = yaml.safe_load("until: 2026-12-01T00:00:00Z")["until"]
+        offset = yaml.safe_load("until: 2026-12-01T00:00:00+02:00")["until"]
+
+        assert res.RoleGrant(role="oncall", to_user="alice", until=zulu)._data.until == "2026-12-01T00:00:00Z"
+        assert res.RoleGrant(role="oncall", to_user="alice", until=offset)._data.until == "2026-11-30T22:00:00Z"
+
+    def test_to_dict_normalizes_a_datetime_resolved_from_a_var(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", until="{{ var.until }}")
+        grant._data.until = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+        assert grant.to_dict()["until"] == "2026-12-01T10:00:00Z"
+
+    def test_to_dict_rejects_a_naive_datetime_resolved_from_a_var(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", until="{{ var.until }}")
+        grant._data.until = datetime(2026, 12, 1, 10, 0, 0)
+        with pytest.raises(ValueError, match="timezone designator"):
+            grant.to_dict()
+
+    def test_templated_for_interval_is_normalized_after_resolution(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="{{ var.interval }}")
+        assert isinstance(grant._data.for_interval, VarString)
+        grant._data.for_interval = grant._data.for_interval.to_string({"interval": "24 hours"}, {})
+        serialized = grant.to_dict()
+        assert serialized["for_interval"] == "24 HOURS"
+        assert serialized["has_expiration"] is True
+
+    def test_templated_for_interval_invalid_after_resolution(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="{{ var.interval }}")
+        grant._data.for_interval = grant._data.for_interval.to_string({"interval": "36"}, {})
+        with pytest.raises(ValueError, match="for_interval"):
+            grant.to_dict()
+
+    def test_to_dict_rejects_non_string_for_interval_after_resolution(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="{{ var.interval }}")
+        grant._data.for_interval = 36
+        with pytest.raises(ValueError, match="for_interval"):
+            grant.to_dict()
+
+    def test_non_string_for_interval_is_rejected_at_construction(self):
+        with pytest.raises(ValueError, match="for_interval"):
+            res.RoleGrant(role="oncall", to_user="alice", for_interval=36)
+
+    def test_has_expiration_cannot_be_passed_to_spec_init(self):
+        with pytest.raises(TypeError, match="has_expiration"):
+            _RoleGrant(role="oncall", to_user="alice", has_expiration=True)
+
+    def test_role_grant_export_omits_derived_has_expiration(self):
+        from snowcap.operations.export import _format_resource_config
+
+        exported = _format_resource_config(
+            parse_URN("urn:::role_grant/ONCALL?user=ALICE"),
+            {
+                "role": "ONCALL",
+                "to_role": None,
+                "to_user": "ALICE",
+                "for_interval": None,
+                "until": "2026-12-01T00:00:00Z",
+                "has_expiration": True,
+            },
+            ResourceType.ROLE_GRANT,
+        )
+        assert "has_expiration" not in exported
+        assert exported["until"] == "2026-12-01T00:00:00Z"
+
+    def test_to_dict_recomputes_has_expiration_after_resolution(self):
+        grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="{{ var.interval }}")
+        grant._data.for_interval = grant._data.for_interval.to_string({"interval": "24 hours"}, {})
+        assert grant.to_dict()["has_expiration"] is True
+        grant._data.for_interval = None
+        assert grant.to_dict()["has_expiration"] is False
+        grant._data.until = "2026-12-01T00:00:00Z"
+        assert grant.to_dict()["has_expiration"] is True

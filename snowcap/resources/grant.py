@@ -27,6 +27,7 @@ from ..props import FlagProp, IdentifierProp, Props
 from ..resource_name import ResourceName
 from ..role_ref import RoleRef
 from ..scope import AccountScope
+from ..var import VarString, string_contains_var
 from .resource import NamedResource, Resource, ResourcePointer, ResourceSpec
 from .role import DatabaseRole, Role
 from .user import User
@@ -629,19 +630,25 @@ _GRANT_INTERVAL = re.compile(r"^\s*(\d+)\s+(MINUTES?|HOURS?|DAYS?)\s*$", re.IGNO
 GRANT_EXPIRES_ON_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
-def normalize_grant_expiration(value: Union[str, datetime]) -> str:
+def normalize_grant_expiration(value: Union[str, datetime], *, allow_naive_datetime: bool = False) -> str:
     """
     The canonical string form of a role grant's expiration.
 
     Config's `until` and the `expires_on` column Snowflake reports are both run through
-    this so a plan can compare them as strings. A datetime (what the connector returns)
-    without a timezone is taken as UTC, matching how Snowflake reports expires_on; a
-    string must carry a timezone, the same rule Snowflake applies to UNTIL.
+    this so a plan can compare them as strings. A string must carry a timezone, the same
+    rule Snowflake applies to UNTIL. A naive datetime is rejected for config, where it is
+    ambiguous; the connector's expires_on values are naive UTC and pass
+    allow_naive_datetime=True.
     """
     if isinstance(value, datetime):
         ts = value
         if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
+            if allow_naive_datetime:
+                ts = ts.replace(tzinfo=timezone.utc)
+            else:
+                raise ValueError(
+                    f"until must include a timezone designator ('Z' or an offset like '+00:00'), got {value!r}"
+                )
     elif isinstance(value, str):
         text = value.strip()
         if text.upper().endswith("Z"):
@@ -679,9 +686,11 @@ class _RoleGrant(ResourceSpec):
     # was created with, so for_interval itself can't be compared without reporting drift
     # on every plan. Config wins, and has_expiration catches the case that matters: an
     # expiration added to, or dropped from, a grant that already exists.
-    for_interval: str = field(default=None, metadata={"fetchable": False})
+    # Any because validation happens after var-aware coercion below: ints and other bad
+    # YAML values must reach normalize_grant_interval and fail with its useful error.
+    for_interval: Any = field(default=None, metadata={"fetchable": False})
     until: Union[str, datetime] = None
-    has_expiration: bool = False
+    has_expiration: bool = field(default=False, init=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -698,7 +707,9 @@ class _RoleGrant(ResourceSpec):
             if self.for_interval is not None and self.until is not None:
                 raise ValueError("Only one of for_interval or until can be set")
             self.has_expiration = True
-        if isinstance(self.for_interval, str):
+        if isinstance(self.for_interval, str) and string_contains_var(self.for_interval):
+            self.for_interval = VarString(self.for_interval)
+        if self.for_interval is not None and not isinstance(self.for_interval, VarString):
             self.for_interval = normalize_grant_interval(self.for_interval)
         # An until that is still a VarString is a template; it is normalized in
         # to_dict once vars resolve, same as a raw string or datetime value.
@@ -711,8 +722,12 @@ class _RoleGrant(ResourceSpec):
         # Vars resolve after __post_init__, so an until that was a template reaches
         # here as a raw string; remote state is already normalized, so both sides
         # must agree on the canonical form before a plan compares them.
-        if isinstance(until, str):
+        if isinstance(until, (str, datetime)):
             serialized["until"] = normalize_grant_expiration(until)
+        for_interval = serialized.get("for_interval")
+        if for_interval is not None and not isinstance(for_interval, VarString):
+            serialized["for_interval"] = normalize_grant_interval(for_interval)
+        serialized["has_expiration"] = serialized.get("for_interval") is not None or serialized.get("until") is not None
         return serialized
 
 

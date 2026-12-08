@@ -68,6 +68,8 @@ role_grant = RoleGrant(role="oncall", to_user="someuser", until="2026-01-01T00:0
 
 **Note:** You must specify either `to_role` or `to_user`, but not both. `for_interval` and `until` can only be used with `to_user` (or `to_users`).
 
+**Note on `use_account_usage`:** when snowcap is configured with `use_account_usage=True`, grant state is read from `SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS`, which can lag by up to 2 hours. After changing `until` on an existing grant, a plan run within that window may still read the old `EXPIRES_ON` value and propose the same update again; it converges once the view catches up.
+
 In YAML, you can also use the shorthand syntax with `roles` (list) to grant multiple roles at once.
 
 

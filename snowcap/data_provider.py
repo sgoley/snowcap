@@ -1634,46 +1634,40 @@ def _fetch_role_grants_to_users_from_account_usage(session: SnowflakeConnection)
 
     # EXPIRES_ON only exists once temporary role grants reach an account; without the
     # column every grant is permanent, which is what omitting it reports anyway.
-    query = """
+    def query(include_expires_on: bool) -> str:
+        columns = ["CREATED_ON", "ROLE", "GRANTED_TO", "GRANTEE_NAME", "GRANTED_BY"]
+        if include_expires_on:
+            columns.append("EXPIRES_ON")
+        column_sql = ",\n            ".join(columns)
+        return f"""
         SELECT
-            CREATED_ON,
-            ROLE,
-            GRANTED_TO,
-            GRANTEE_NAME,
-            GRANTED_BY,
-            EXPIRES_ON
+            {column_sql}
         FROM SNOWFLAKE.ACCOUNT_USAGE.GRANTS_TO_USERS
         WHERE DELETED_ON IS NULL
     """
+
+    results = None
     try:
-        results = execute(session, query, cacheable=True)
+        results = execute(session, query(include_expires_on=True), cacheable=True)
     except ProgrammingError as err:
         if err.errno in (INVALID_COLUMN_ERR, INVALID_IDENTIFIER):
             logger.debug("GRANTS_TO_USERS has no EXPIRES_ON column (temporary grants preview) - retrying without it")
             try:
-                results = execute(
-                    session,
-                    query.replace(",\n            EXPIRES_ON", ""),
-                    cacheable=True,
-                )
+                results = execute(session, query(include_expires_on=False), cacheable=True)
             except Exception as retry_err:
                 logger.warning(
                     f"ACCOUNT_USAGE GRANTS_TO_USERS query failed unexpectedly: {retry_err} - falling back to SHOW queries"
                 )
-                _mark_account_usage_fallback(session)
-                return None
         elif err.errno == ACCESS_CONTROL_ERR:
             logger.warning("ACCOUNT_USAGE GRANTS_TO_USERS query failed: access denied - falling back to SHOW queries")
-            _mark_account_usage_fallback(session)
-            return None
         else:
             logger.warning(
                 f"ACCOUNT_USAGE GRANTS_TO_USERS query failed with error {err.errno}: {err.msg} - falling back to SHOW queries"
             )
-            _mark_account_usage_fallback(session)
-            return None
     except Exception as err:
         logger.warning(f"ACCOUNT_USAGE GRANTS_TO_USERS query failed unexpectedly: {err} - falling back to SHOW queries")
+
+    if results is None:
         _mark_account_usage_fallback(session)
         return None
 
@@ -3116,7 +3110,8 @@ def _grant_expires_on(grant: dict) -> Optional[str]:
     expires_on = grant.get("expires_on")
     if expires_on is None:
         return None
-    expires_on = normalize_grant_expiration(expires_on)
+    # The connector returns naive datetimes; Snowflake timestamps are UTC.
+    expires_on = normalize_grant_expiration(expires_on, allow_naive_datetime=True)
     now = datetime.datetime.now(datetime.timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
     if expires_on <= now:
         return _EXPIRED_GRANT

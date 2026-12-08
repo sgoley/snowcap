@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import (
     Any,
     Generator,
@@ -60,7 +61,7 @@ from .resource_name import ResourceName
 from .resource_tags import ResourceTags
 from .resources import Database, Grant, RoleGrant, Schema
 from .resources.database import public_schema_urn
-from .resources.grant import INHERITED_GRANT_DOCS, _Grant, grant_on_clause
+from .resources.grant import GRANT_EXPIRES_ON_FORMAT, INHERITED_GRANT_DOCS, _Grant, grant_on_clause
 from .resources.resource import (
     RESOURCE_SCOPES,
     NamedResource,
@@ -1522,12 +1523,24 @@ class Blueprint:
         exceptions = []
         enterprise_resources: dict[str, list[str]] = {}
 
+        now_utc = datetime.now(timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
         for change in plan:
             if isinstance(change, UpdateResource):
                 if "name" in change.delta:
                     exceptions.append(f"Renaming resources is not allowed (ref: {change.urn})")
                 if change.resource_cls.resource_type == ResourceType.GRANT:
                     exceptions.append(f"Grants cannot be updated (ref: {change.urn})")
+
+            if (
+                isinstance(change, (CreateResource, UpdateResource))
+                and change.urn.resource_type == ResourceType.ROLE_GRANT
+            ):
+                until = change.after.get("until")
+                if until is not None and until <= now_utc:
+                    exceptions.append(
+                        f"Role grant {change.urn} has expired until timestamp {until}; "
+                        "Snowflake requires until to be in the future"
+                    )
 
             # Edition exceptions - collect by resource type for better display
             if session_ctx["account_edition"] == AccountEdition.STANDARD:

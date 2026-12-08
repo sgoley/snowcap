@@ -147,6 +147,8 @@ def export_resource(
 def _format_resource_config(urn: URN, resource: dict, resource_type: ResourceType) -> dict:
     if resource_type == ResourceType.GRANT:
         return grant_yaml(resource)
+    if resource_type == ResourceType.ROLE_GRANT:
+        resource = {k: v for k, v in resource.items() if k != "has_expiration"}
     if resource_type == ResourceType.USER_KEY_PAIR:
         # fingerprint and has_expiration are derived from key material and a duration that
         # only config has. Emitting them would produce a block the loader rejects; what an

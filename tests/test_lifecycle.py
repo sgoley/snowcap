@@ -887,18 +887,6 @@ class TestUpdateMaskingPolicy:
         ]
 
 
-class TestUpdateRoleGrant:
-    """Tests for update_role_grant function."""
-
-    def test_raises_not_implemented(self):
-        """Test that role grant updates raise NotImplementedError."""
-        urn = make_urn(ResourceType.ROLE_GRANT, "GRANT")
-        data = {}
-        props = MockProps("")
-        with pytest.raises(NotImplementedError):
-            update_role_grant(urn, data, props)
-
-
 class TestUpdateScannerPackage:
     """Tests for update_scanner_package function."""
 
@@ -2189,3 +2177,27 @@ class TestUpdateRoleGrant:
         urn = make_urn_with_params(ResourceType.ROLE_GRANT, "ONCALL", params={"role": "PARENT"})
         with pytest.raises(NotImplementedError):
             update_role_grant(urn, {"has_expiration": True}, MockProps(""), {"role": "ONCALL"})
+
+    def test_unexpected_delta_keys_raise(self):
+        """A delta whose target state carries no expiration cannot be rendered."""
+        with pytest.raises(NotImplementedError) as exc_info:
+            update_role_grant(self._urn(), {"until": None}, MockProps(""), self._after())
+        assert "delta keys" in str(exc_info.value)
+
+    def test_create_and_update_share_expiration_clause(self):
+        """The same target state renders the same FOR INTERVAL / UNTIL clause in
+        create and update, so the two paths cannot drift apart."""
+        urn = make_urn(ResourceType.ROLE_GRANT, "GRANT")
+        data = {
+            "role": "ONCALL",
+            "to_role": None,
+            "to_user": "ALICE",
+            "for_interval": None,
+            "until": "2026-12-01T00:00:00Z",
+        }
+        create_sql = create_role_grant(urn, data, MockProps(""))
+        update_sql = update_role_grant(
+            self._urn(), {"until": data["until"]}, MockProps(""), self._after(until=data["until"])
+        )
+        assert create_sql == "GRANT ROLE ONCALL TO USER ALICE UNTIL '2026-12-01T00:00:00Z'"
+        assert update_sql == create_sql + " RESET EXPIRATION"

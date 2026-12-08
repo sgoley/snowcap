@@ -295,6 +295,15 @@ def create_row_access_policy(urn: URN, data: dict, props: Props, if_not_exists: 
     )
 
 
+def _role_grant_expiration_clause(data: dict) -> str:
+    """The FOR INTERVAL / UNTIL clause for a role grant, or "" for a permanent grant."""
+    if data.get("for_interval"):
+        return f"FOR INTERVAL {_single_quote(data['for_interval'])}"
+    if data.get("until"):
+        return f"UNTIL {_single_quote(data['until'])}"
+    return ""
+
+
 def create_role_grant(urn: URN, data: dict, props: Props, if_not_exists: bool = False):
     if data["to_role"] is not None:
         to = data["to_role"]
@@ -304,11 +313,6 @@ def create_role_grant(urn: URN, data: dict, props: Props, if_not_exists: bool = 
         to_type = "USER"
     # FOR INTERVAL and UNTIL only apply to grants of a role to a user; the spec
     # rejects them on a grant to a role before SQL is ever rendered.
-    expiration = ""
-    if data.get("for_interval"):
-        expiration = f"FOR INTERVAL {_single_quote(data['for_interval'])}"
-    elif data.get("until"):
-        expiration = f"UNTIL {_single_quote(data['until'])}"
     return tidy_sql(
         "GRANT",
         "ROLE",
@@ -316,7 +320,7 @@ def create_role_grant(urn: URN, data: dict, props: Props, if_not_exists: bool = 
         "TO",
         to_type,
         to,
-        expiration,
+        _role_grant_expiration_clause(data),
     )
 
 
@@ -601,22 +605,9 @@ def update_role_grant(urn: URN, data: dict, props: Props, after: dict) -> str:
     if data.get("has_expiration") is False:
         # Desired state is a permanent grant; a plain GRANT drops the expiration.
         return tidy_sql("GRANT", "ROLE", role, "TO", "USER", user)
-    if after.get("for_interval"):
-        return tidy_sql(
-            "GRANT",
-            "ROLE",
-            role,
-            "TO",
-            "USER",
-            user,
-            "FOR INTERVAL",
-            _single_quote(after["for_interval"]),
-            "RESET EXPIRATION",
-        )
-    if after.get("until"):
-        return tidy_sql(
-            "GRANT", "ROLE", role, "TO", "USER", user, "UNTIL", _single_quote(after["until"]), "RESET EXPIRATION"
-        )
+    expiration = _role_grant_expiration_clause(after)
+    if expiration:
+        return tidy_sql("GRANT", "ROLE", role, "TO", "USER", user, expiration, "RESET EXPIRATION")
     raise NotImplementedError(f"Cannot update {urn}: got delta keys {sorted(data.keys())!r}")
 
 

@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -78,6 +79,7 @@ from snowcap.exceptions import (
 )
 from snowcap.identifiers import FQN, URN, parse_URN
 from snowcap.resource_name import ResourceName
+from snowcap.resources.grant import GRANT_EXPIRES_ON_FORMAT
 from snowcap.resources.resource import ResourcePointer
 from snowcap.var import VarString
 
@@ -3095,3 +3097,53 @@ class TestResourceMonitorPlanning:
         assert executed[alter - 1] == "USE ROLE OLD_OWNER"
         assert executed[transfer - 1] == "USE ROLE ACCOUNTADMIN"
         assert alter < transfer
+
+
+class TestRoleGrantPastUntilPlanValidation:
+    """Snowflake rejects UNTIL in the past, and expired grants are absent in fetch state."""
+
+    @staticmethod
+    def _blueprint_and_plan(session_ctx, remote_state, until):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", until=until)])
+        manifest = blueprint.generate_manifest(session_ctx)
+        return blueprint, manifest, diff(remote_state, manifest)
+
+    def test_create_role_grant_with_past_until_is_nonconforming(self, session_ctx, remote_state):
+        past_until = "2020-01-01T00:00:00Z"
+        blueprint, _, plan = self._blueprint_and_plan(session_ctx, remote_state, past_until)
+        change = find_change_by_urn(plan, parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE"))
+        assert isinstance(change, CreateResource)
+
+        with pytest.raises(NonConformingPlanException, match="expired until timestamp") as exc_info:
+            blueprint._raise_for_nonconforming_plan(session_ctx, plan)
+
+        assert str(change.urn) in str(exc_info.value)
+        assert past_until in str(exc_info.value)
+        assert "Snowflake requires until to be in the future" in str(exc_info.value)
+
+    def test_update_role_grant_with_past_until_is_nonconforming(self, session_ctx, remote_state):
+        past_until = "2020-01-01T00:00:00Z"
+        blueprint, manifest, create_plan = self._blueprint_and_plan(session_ctx, remote_state, past_until)
+        urn = parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE")
+        create_change = find_change_by_urn(create_plan, urn)
+        assert isinstance(create_change, CreateResource)
+
+        updated_remote_state = dict(remote_state)
+        updated_remote_state[urn] = {**manifest[urn].data, "until": None, "has_expiration": False}
+        plan = diff(updated_remote_state, manifest)
+        change = find_change_by_urn(plan, urn)
+        assert isinstance(change, UpdateResource)
+
+        with pytest.raises(NonConformingPlanException, match="expired until timestamp") as exc_info:
+            blueprint._raise_for_nonconforming_plan(session_ctx, plan)
+
+        assert str(change.urn) in str(exc_info.value)
+        assert past_until in str(exc_info.value)
+
+    def test_create_role_grant_with_future_until_is_allowed(self, session_ctx, remote_state):
+        future_until = (datetime.now(timezone.utc) + timedelta(days=1)).strftime(GRANT_EXPIRES_ON_FORMAT)
+        blueprint, _, plan = self._blueprint_and_plan(session_ctx, remote_state, future_until)
+        change = find_change_by_urn(plan, parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE"))
+        assert isinstance(change, CreateResource)
+
+        blueprint._raise_for_nonconforming_plan(session_ctx, plan)
